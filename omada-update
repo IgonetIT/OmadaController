@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Omada Controller updater for Ubuntu Server 24.04 / 26.04 LTS (amd64)
+# Aggiorna le dipendenze e scarica l'ultimo pacchetto Linux x64 .deb dalla pagina ufficiale TP-Link.
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+PAGE_URL="https://support.omadanetworks.com/en/download/software/omada-controller/"
+BACKUP_DIR="/var/backups/omada"
+LOG_FILE="/var/log/omada-update.log"
+WORK_DIR="$(mktemp -d)"
+SERVICE_CMD="/usr/bin/tpeap"
+
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG_FILE"; }
+die() { log "ERRORE: $*"; exit 1; }
+cleanup() { rm -rf "$WORK_DIR"; }
+trap cleanup EXIT
+
+usage() {
+  cat <<'EOF'
+Uso:
+  sudo omada-update          Aggiorna dipendenze e controller (con conferma)
+  sudo omada-update --check  Controlla soltanto la versione disponibile, senza modifiche
+  sudo omada-update --yes    Aggiorna senza chiedere conferma
+
+Il pacchetto viene scaricato dalla pagina ufficiale TP-Link.
+EOF
+}
+
+[[ $EUID -eq 0 ]] || { echo "Eseguire con sudo."; exit 1; }
+
+MODE="prompt"
+case "${1:-}" in
+  "") ;;
+  --check) MODE="check" ;;
+  --yes) MODE="yes" ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage; exit 2 ;;
+esac
+
+for cmd in curl python3 dpkg dpkg-deb systemctl tar apt-get; do
+  command -v "$cmd" >/dev/null 2>&1 || die "Comando mancante: $cmd"
+done
+[[ -x "$SERVICE_CMD" ]] || die "Omada non risulta installato: manca $SERVICE_CMD"
+[[ -d /opt/tplink/EAPController ]] || die "Directory Omada non trovata in /opt/tplink/EAPController"
+
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+touch "$LOG_FILE"
+chmod 600 "$LOG_FILE"
+
+. /etc/os-release
+OS_ID="${ID:-}"
+OS_VERSION="${VERSION_ID:-}"
+ARCH="$(dpkg --print-architecture)"
+[[ "$ARCH" == "amd64" ]] || die "Architettura non supportata: $ARCH"
+
+case "$OS_ID:$OS_VERSION" in
+  ubuntu:24.04)
+    # TP-Link indica il repository MongoDB "jammy" anche su 24.04.
+    MONGO_SUITE="jammy"
+    ;;
+  ubuntu:26.04)
+    # MongoDB 8.0 non pubblica pacchetti server per "resolute" (26.04).
+    # Omada 6.4 supporta al massimo MongoDB 8.x: usare il repository 8.0 "noble" (24.04).
+    MONGO_SUITE="noble"
+    ;;
+  *)
+    die "Sistema non supportato: ${OS_ID:-sconosciuto} ${OS_VERSION:-sconosciuto}. Supportati Ubuntu 24.04 e 26.04 LTS."
+    ;;
+esac
+
+java_major() {
+  java -version 2>&1 | awk -F '"' '/version/ {split($2,a,"."); if (a[1]=="1") print a[2]; else print a[1]; exit}'
+}
+
+require_java() {
+  local jm
+  jm="$(java_major || true)"
+  [[ "${jm:-}" =~ ^[0-9]+$ ]] || die "Java non rilevato. Per Omada 6.4+ è richiesto OpenJDK 21."
+  (( jm >= 21 )) || die "Java $jm rilevato. Omada 6.4+ richiede Java 21 o successivo. Selezionare OpenJDK 21 con: sudo update-alternatives --config java"
+}
+
+require_mongo() {
+  local mv mm
+  mv="$(mongod --version 2>/dev/null | sed -n 's/^db version v\?\([0-9][0-9.]*\).*/\1/p' | head -n1 || true)"
+  mm="${mv%%.*}"
+  [[ "${mm:-}" =~ ^[0-9]+$ ]] || die "MongoDB non rilevato."
+  (( mm >= 4 && mm <= 8 )) || die "MongoDB $mv rilevato. Omada 6.4 supporta MongoDB 4.4-8.x."
+  systemctl is-active --quiet mongod || die "Il servizio MongoDB (mongod) non risulta attivo."
+}
+
+configure_mongodb_repo() {
+  install -d -m 0755 /usr/share/keyrings
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    https://www.mongodb.org/static/pgp/server-8.0.asc \
+    | gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg
+  chmod 0644 /usr/share/keyrings/mongodb-server-8.0.gpg
+  echo "deb [ arch=amd64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu ${MONGO_SUITE}/mongodb-org/8.0 multiverse" \
+    > /etc/apt/sources.list.d/mongodb-org-8.0.list
+}
+
+ensure_dependencies() {
+  log "Aggiornamento dipendenze (OpenJDK 21, JSVC, MongoDB 8.0)..."
+  DEBIAN_FRONTEND=noninteractive apt-get update || die "apt-get update non riuscito."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    ca-certificates curl gnupg python3 jsvc openjdk-21-jre-headless \
+    || die "Installazione prerequisiti non riuscita."
+  configure_mongodb_repo || die "Configurazione repository MongoDB 8.0 non riuscita."
+  DEBIAN_FRONTEND=noninteractive apt-get update || die "apt-get update (MongoDB) non riuscito."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y mongodb-org mongodb-database-tools \
+    || die "Installazione MongoDB 8.0 non riuscita."
+  systemctl enable --now mongod || die "Avvio MongoDB non riuscito."
+  systemctl is-active --quiet mongod || die "MongoDB non risulta attivo."
+}
+
+fetch_latest() {
+  log "Recupero pagina ufficiale TP-Link..."
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    "$PAGE_URL" -o "$WORK_DIR/download-page.html" || die "Impossibile leggere la pagina TP-Link."
+
+  # Estrae i link .deb x64 ospitati sul dominio static.tp-link.com e sceglie
+  # la versione numericamente più alta. Se TP-Link cambia la pagina, fallisce senza installare.
+  python3 - "$WORK_DIR/download-page.html" "$WORK_DIR/latest-url" "$WORK_DIR/latest-version" <<'PY' || die "Non riesco a identificare in modo sicuro il pacchetto .deb ufficiale."
+import sys, re
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse, unquote
+
+html_path, url_out, ver_out = sys.argv[1:]
+html = open(html_path, encoding="utf-8", errors="replace").read()
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hrefs = []
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.hrefs.append(href)
+
+p = Links()
+p.feed(html)
+candidates = []
+for href in p.hrefs:
+    url = urljoin("https://support.omadanetworks.com/", href)
+    parsed = urlparse(url)
+    path = unquote(parsed.path)
+    if parsed.scheme != "https" or parsed.hostname != "static.tp-link.com":
+        continue
+    if not path.lower().endswith(".deb"):
+        continue
+    if "linux_x64" not in path.lower() or "omada" not in path.lower():
+        continue
+    m = re.search(r'v?(\d+\.\d+\.\d+\.\d+)', path, re.I)
+    if not m:
+        continue
+    version = m.group(1)
+    key = tuple(int(x) for x in version.split("."))
+    candidates.append((key, version, url))
+
+if not candidates:
+    raise SystemExit("Nessun pacchetto Omada Linux x64 .deb riconosciuto nella pagina TP-Link.")
+
+candidates.sort(key=lambda x: x[0], reverse=True)
+_, version, url = candidates[0]
+open(url_out, "w").write(url)
+open(ver_out, "w").write(version)
+PY
+
+  DOWNLOAD_URL="$(cat "$WORK_DIR/latest-url")"
+  PAGE_VERSION="$(cat "$WORK_DIR/latest-version")"
+  [[ "$DOWNLOAD_URL" == https://static.tp-link.com/* ]] || die "Dominio download non autorizzato."
+  [[ "$DOWNLOAD_URL" == *.deb ]] || die "Il link individuato non è un pacchetto .deb."
+}
+
+installed_omada_pkg() {
+  { dpkg-query -W -f='${Package}\n' 2>/dev/null || true; } \
+    | awk '$0 == "omadac" || $0 == "omada" {print; exit}'
+}
+
+fetch_latest
+
+PKG_NAME="$(installed_omada_pkg)"
+[[ -n "$PKG_NAME" ]] || die "Il pacchetto Omada non risulta installato con dpkg."
+CURRENT_VERSION="$(dpkg-query -W -f='${Version}' "$PKG_NAME" 2>/dev/null || true)"
+[[ -n "$CURRENT_VERSION" ]] || die "Versione installata di $PKG_NAME non rilevabile."
+
+log "Omada installato: $CURRENT_VERSION"
+log "Omada disponibile: $PAGE_VERSION"
+
+if dpkg --compare-versions "$PAGE_VERSION" le "$CURRENT_VERSION"; then
+  log "Nessun aggiornamento disponibile. Nessuna modifica effettuata."
+  exit 0
+fi
+
+if [[ "$MODE" == "check" ]]; then
+  log "Aggiornamento disponibile. Eseguire: sudo omada-update"
+  exit 0
+fi
+
+DEB_NAME="$(basename "${DOWNLOAD_URL%%\?*}")"
+DEB_PATH="$WORK_DIR/$DEB_NAME"
+
+log "Download da static.tp-link.com..."
+curl --fail --show-error --location --proto '=https' --tlsv1.2 \
+  --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$DEB_PATH" || die "Download non riuscito."
+
+SIZE="$(stat -c '%s' "$DEB_PATH")"
+(( SIZE > 50000000 )) || die "Pacchetto troppo piccolo ($SIZE byte): download probabilmente incompleto."
+
+DEB_PKG_NAME="$(dpkg-deb -f "$DEB_PATH" Package 2>/dev/null)" || die "Il file scaricato non è un pacchetto Debian valido."
+NEW_VERSION="$(dpkg-deb -f "$DEB_PATH" Version 2>/dev/null)"
+DEB_ARCH="$(dpkg-deb -f "$DEB_PATH" Architecture 2>/dev/null)"
+[[ "$DEB_PKG_NAME" == "$PKG_NAME" ]] || die "Pacchetto inatteso: $DEB_PKG_NAME (atteso $PKG_NAME)."
+[[ "$DEB_ARCH" == "amd64" || "$DEB_ARCH" == "all" ]] || die "Architettura del pacchetto inattesa: $DEB_ARCH"
+[[ "$NEW_VERSION" == *"$PAGE_VERSION"* || "$PAGE_VERSION" == *"$NEW_VERSION"* ]] || die "La versione del pacchetto ($NEW_VERSION) non corrisponde a quella della pagina ($PAGE_VERSION)."
+
+if dpkg --compare-versions "$NEW_VERSION" le "$CURRENT_VERSION"; then
+  log "Nessun aggiornamento disponibile. Nessuna modifica effettuata."
+  exit 0
+fi
+
+echo
+echo "ATTENZIONE: verrà aggiornato Omada Controller."
+echo "Prima dell'operazione verrà creato un archivio locale dei dati trovati."
+echo "È comunque raccomandato un backup applicativo dalla GUI Omada e un backup VM Proxmox."
+echo "Pacchetto: $DEB_NAME"
+echo "Versione:  $CURRENT_VERSION -> $NEW_VERSION"
+echo
+if [[ "$MODE" != "yes" ]]; then
+  read -r -p "Procedere? [s/N] " ANSWER || ANSWER=""
+  [[ "$ANSWER" =~ ^[sS]([iI])?$ ]] || { log "Operazione annullata dall'utente."; exit 0; }
+fi
+
+# Conserva le directory dati e il database MongoDB con i servizi fermi.
+# Non prosegue se non trova almeno una directory dati Omada.
+DATA_PATHS=()
+for p in /opt/tplink/EAPController/data /opt/tplink/EAPController/properties /var/lib/mongodb; do
+  [[ -e "$p" ]] && DATA_PATHS+=("$p")
+done
+((${#DATA_PATHS[@]} > 0)) || die "Non trovo directory dati da salvare: backup annullato."
+
+STAMP="$(date '+%Y%m%d-%H%M%S')"
+BACKUP_FILE="$BACKUP_DIR/omada-preupdate-$STAMP.tar.gz"
+MONGOD_WAS_ACTIVE=0
+OMADA_STOPPED=0
+
+restore_services() {
+  if (( MONGOD_WAS_ACTIVE )); then
+    systemctl start mongod || true
+  fi
+  if (( OMADA_STOPPED )); then
+    "$SERVICE_CMD" start || true
+  fi
+}
+trap 'restore_services; cleanup' EXIT
+
+log "Arresto controller Omada..."
+"$SERVICE_CMD" stop || die "Impossibile arrestare Omada."
+OMADA_STOPPED=1
+
+if systemctl is-active --quiet mongod; then
+  MONGOD_WAS_ACTIVE=1
+  log "Arresto temporaneo MongoDB per backup consistente..."
+  systemctl stop mongod || die "Impossibile arrestare MongoDB."
+fi
+
+log "Creazione backup: $BACKUP_FILE"
+tar -czpf "$BACKUP_FILE" --absolute-names "${DATA_PATHS[@]}" || die "Backup non riuscito."
+chmod 600 "$BACKUP_FILE"
+tar -tzf "$BACKUP_FILE" >/dev/null || die "Verifica archivio backup fallita."
+
+if (( MONGOD_WAS_ACTIVE )); then
+  systemctl start mongod || die "Impossibile riavviare MongoDB."
+fi
+
+# Le dipendenze vengono aggiornate dopo il backup: se l'aggiornamento fallisce
+# resta comunque un archivio dei dati precedente.
+ensure_dependencies
+require_java
+require_mongo
+
+log "Installazione pacchetto Omada..."
+# Evita il prompt debconf "continuare l'installazione?" durante l'upgrade;
+# il backup viene già gestito da questo script.
+echo "omadac tpeap/backup_check boolean true" | debconf-set-selections
+echo "omadac tpeap/import_db boolean false" | debconf-set-selections
+DEBIAN_FRONTEND=noninteractive apt-get install -y "$DEB_PATH" || die "Installazione pacchetto Omada non riuscita. Backup conservato: $BACKUP_FILE"
+
+log "Avvio controller Omada..."
+"$SERVICE_CMD" status || "$SERVICE_CMD" start || die "Installazione eseguita ma avvio Omada non riuscito. Backup conservato: $BACKUP_FILE"
+OMADA_STOPPED=0
+
+sleep 8
+if ! "$SERVICE_CMD" status; then
+  die "Omada non risulta attivo dopo l'aggiornamento. Conservato backup: $BACKUP_FILE"
+fi
+
+INSTALLED_AFTER="$(dpkg-query -W -f='${Version}' "$PKG_NAME" 2>/dev/null || true)"
+log "Aggiornamento completato. Versione installata: ${INSTALLED_AFTER:-sconosciuta}"
+log "Backup conservato in: $BACKUP_FILE"
+
+# Mantiene gli ultimi 7 backup.
+find "$BACKUP_DIR" -maxdepth 1 -type f -name 'omada-preupdate-*.tar.gz' -printf '%T@ %p\n' \
+  | sort -nr | awk 'NR>7 {$1=""; sub(/^ /,""); print}' \
+  | while IFS= read -r old; do rm -f -- "$old"; done
+
+log "Fine procedura."
